@@ -10,6 +10,25 @@
 !.yarn/releases
 !.yarn/versions
 
+# python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.pycache
+*.pytest_cache
+*.mypy_cache
+*.coverage
+.tox
+.nox
+.venv
+venv/
+ENV/
+env/
+.env
+pip-log.txt
+pip-delete-this-directory.txt
+
 # testing
 /coverage
 

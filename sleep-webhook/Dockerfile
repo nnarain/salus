@@ -5,9 +5,6 @@ ENV PYTHONUNBUFFERED=1
 
 COPY server.py .
 
-RUN useradd --system --no-create-home webhook \
-    && mkdir /data && chown webhook /data
-USER webhook
 VOLUME /data
 
 EXPOSE 8000
