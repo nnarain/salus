@@ -30,9 +30,12 @@ import { getMaintenanceEstimate } from '@/lib/calorieEstimate';
 import { estimateProteinTargetGrams } from '@/lib/nutritionGoals';
 import {
   CALORIE_BALANCE_TOLERANCE_KCAL,
+  calculateFatFreeMassIndex,
   createSampleThirtyDayWeightTrend,
   getCalorieBalanceTone,
+  getFatFreeMassIndexReference,
   getSevenDayCalorieSummary,
+  getSevenDayLowestWeight,
   getThirtyDayWeightTrend,
   getVisceralFatScaleColor,
   getWeightTrendTone,
@@ -85,8 +88,8 @@ export default function Home() {
   const [isExportModalOpen, setIsExportModalOpen] = useState(false);
   const [isWaistHeightInfoModalOpen, setIsWaistHeightInfoModalOpen] = useState(false);
   const [isBodyFatInfoModalOpen, setIsBodyFatInfoModalOpen] = useState(false);
+  const [isFfmiInfoModalOpen, setIsFfmiInfoModalOpen] = useState(false);
   const [isCalorieEstimateInfoModalOpen, setIsCalorieEstimateInfoModalOpen] = useState(false);
-  const [lowestWeight, setLowestWeight] = useState<number | null>(null);
   const [waistHeightRatio, setWaistHeightRatio] = useState<number | null>(null);
   const [bodyFatPercentage, setBodyFatPercentage] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
@@ -114,6 +117,9 @@ export default function Home() {
   const latestWeightEntry = useMemo(() => biometrics
     .filter((entry) => entry.metric_type === 'weight' && entry.value > 0)
     .sort((first, second) => second.date.localeCompare(first.date))[0], [biometrics]);
+  const lowestWeight = useMemo(() => getSevenDayLowestWeight(biometrics), [biometrics]);
+  const ffmi = calculateFatFreeMassIndex(latestWeightEntry, latestBodyFatEntry, profile);
+  const ffmiReference = getFatFreeMassIndexReference(ffmi, profile);
   const latestVisceralFat = biometrics
     .filter((entry) => entry.metric_type === 'visceral_fat_level' && Number.isFinite(entry.value) && entry.value >= 0)
     .sort((first, second) => second.date.localeCompare(first.date)
@@ -213,42 +219,6 @@ export default function Home() {
           const biometricsArray: BiometricEntry[] = biometricsData.data;
           setBiometrics(biometricsArray);
           
-          // Calculate lowest weight in last 7 days
-          const sevenDaysAgo = new Date();
-          sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
-          
-          const recentWeights = biometricsArray.filter((entry) => {
-            const entryDate = new Date(entry.date);
-            return entry.metric_type === 'weight' && entryDate >= sevenDaysAgo;
-          });
-
-          if (recentWeights.length > 0) {
-            // Convert all weights to kg for comparison
-            const weightsInKg = recentWeights.map((entry) => {
-              if (entry.unit === 'lbs') {
-                return poundsToKilograms(entry.value);
-              }
-              return entry.value;
-            });
-            
-            const minWeight = Math.min(...weightsInKg);
-            setLowestWeight(minWeight);
-          }
-          else {
-            // No weights in last 7 days, take the last recorded weight
-            const allWeights = biometricsArray.filter((entry) => entry.metric_type === 'weight');
-            if (allWeights.length > 0) {
-              const latestWeightEntry = allWeights.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime())[0];
-              let weightInKg = latestWeightEntry.value;
-              if (latestWeightEntry.unit === 'lbs') {
-                weightInKg = poundsToKilograms(latestWeightEntry.value);
-              }
-              setLowestWeight(weightInKg);
-            } else {
-              setLowestWeight(null);
-            }
-          }
-
           // Calculate waist-to-height ratio
           const profileData2: UserProfile | null = profileData.data;
           setProfile(profileData2);
@@ -488,12 +458,14 @@ export default function Home() {
             </p>
           </StatCard>
           <StatCard
-            title="Lowest Weight (Last 7 Days)"
-            value={lowestWeight !== null
+            title="Weight (Last 7 Days)"
+            value={lowestWeight !== undefined
               ? (weightDisplayUnit === 'lbs' ? kilogramsToPounds(lowestWeight) : lowestWeight).toFixed(1)
               : 'N/A'}
-            unit={lowestWeight !== null ? weightDisplayUnit : undefined}
-            description="Minimum weight recorded in the past week"
+            unit={lowestWeight !== undefined ? weightDisplayUnit : undefined}
+            description={weightTrendDescription}
+            descriptionColor={SUMMARY_TONE_STYLES[weightTrendTone].description}
+            borderColor={SUMMARY_TONE_STYLES[weightTrendTone].border}
             loading={loading}
             icon={
               <svg
@@ -508,7 +480,12 @@ export default function Home() {
                 <path d="M3 6l3 1m0 0l-3 9a5.002 5.002 0 006.001 0M6 7l3 9M6 7l6-2m6 2l3-1m-3 1l-3 9a5.002 5.002 0 006.001 0M18 7l3 9m-3-9l-6-2m0-2v2m0 16V5m0 16H9m3 0h3"></path>
               </svg>
             }
-          />
+          >
+            <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">
+              {lowestWeight !== undefined ? 'Lowest weight in the last 7 days' : 'No weight recorded in the last 7 days'}
+            </p>
+            <p className="mt-3 text-xs font-medium text-gray-600 dark:text-gray-400">30-day average trend</p>
+          </StatCard>
           <StatCard
             title="Calorie Balance (7-Day Avg)"
             value={estimatedDailyBalance !== null ? `~${Math.abs(estimatedDailyBalance).toLocaleString()}` : 'N/A'}
@@ -550,23 +527,41 @@ export default function Home() {
             </dl>
           </StatCard>
           <StatCard
-            title="Weight Trend (30-Day Avg)"
-            value={thirtyDayWeightTrend.currentAverageKg !== undefined
-              ? (weightDisplayUnit === 'lbs'
-                ? kilogramsToPounds(thirtyDayWeightTrend.currentAverageKg)
-                : thirtyDayWeightTrend.currentAverageKg).toFixed(1)
-              : 'N/A'}
-            unit={thirtyDayWeightTrend.currentAverageKg !== undefined ? weightDisplayUnit : undefined}
-            description={weightTrendDescription}
-            descriptionColor={SUMMARY_TONE_STYLES[weightTrendTone].description}
-            borderColor={SUMMARY_TONE_STYLES[weightTrendTone].border}
+            title="Fat-Free Mass Index"
+            value={ffmi !== undefined ? ffmi.toFixed(2) : 'N/A'}
+            unit={ffmi !== undefined ? 'kg/m²' : undefined}
+            description={ffmi === undefined
+              ? 'Add valid weight, body fat percentage, and height to calculate'
+              : ffmiReference === 'unavailable'
+                ? 'Adult reference unavailable · check age and biological sex in settings'
+                : ffmiReference === 'below' ? 'Below low reference cutoff' : 'At or above low reference cutoff'}
+            descriptionColor={ffmiReference === 'below' ? SUMMARY_TONE_STYLES.yellow.description : undefined}
+            borderColor={ffmiReference === 'below'
+              ? SUMMARY_TONE_STYLES.yellow.border
+              : ffmiReference === 'at-or-above'
+                ? SUMMARY_TONE_STYLES.blue.border
+                : 'border-gray-300 dark:border-gray-600'}
             loading={loading}
+            onInfoClick={() => setIsFfmiInfoModalOpen(true)}
             icon={
               <svg className="h-6 w-6 text-teal-600 dark:text-teal-400" fill="none" stroke="currentColor" strokeWidth="2" viewBox="0 0 24 24">
                 <path strokeLinecap="round" strokeLinejoin="round" d="M4 19V5m0 14h16M7 15l4-4 3 3 5-7" />
               </svg>
             }
-          />
+          >
+            {ffmi !== undefined && (
+              <>
+                <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                  Estimated · weight {latestWeightEntry?.date} · body fat {latestBodyFatEntry?.date}
+                </p>
+                {latestWeightEntry?.date !== latestBodyFatEntry?.date && (
+                  <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                    Measurement dates differ; estimate may be less reliable.
+                  </p>
+                )}
+              </>
+            )}
+          </StatCard>
         </section>
 
         {/* Action Buttons for Forms */}
@@ -732,6 +727,73 @@ export default function Home() {
           isOpen={isBodyFatInfoModalOpen}
           onClose={() => setIsBodyFatInfoModalOpen(false)}
         />
+
+        <Modal
+          isOpen={isFfmiInfoModalOpen}
+          onClose={() => setIsFfmiInfoModalOpen(false)}
+          title="Fat-Free Mass Index"
+        >
+          <div className="space-y-4 text-sm text-gray-700 dark:text-gray-300">
+            <p>
+              Fat-free mass includes muscle, bone, organs, and water. FFMI adjusts that mass for height;
+              it is not a direct measure of muscle alone.
+            </p>
+            <p className="rounded-md bg-gray-50 p-3 font-mono text-xs dark:bg-gray-700/50">
+              FFMI = weight (kg) × (1 − body fat % / 100) / height (m)²
+            </p>
+            <p>
+              The estimate uses your latest logged weight and body fat percentage and your current profile height.
+              The dates are shown on the card because readings taken at different times may not reflect the same body composition.
+              Body fat estimates, especially from impedance scales, can vary with hydration and measurement conditions.
+            </p>
+            <section>
+              <h3 className="mb-3 text-lg font-semibold text-gray-900 dark:text-white">FFMI Ranges - Men</h3>
+              <div className="space-y-2">
+                <div className="flex items-center gap-3 rounded-lg border border-yellow-200 bg-yellow-50 p-3 dark:border-yellow-700 dark:bg-yellow-900/20">
+                  <div className="w-24 flex-shrink-0 font-semibold text-gray-900 dark:text-white">&lt; 17</div>
+                  <div>Below low cutoff</div>
+                </div>
+                <div className="flex items-center gap-3 rounded-lg border border-blue-200 bg-blue-50 p-3 dark:border-blue-700 dark:bg-blue-900/20">
+                  <div className="w-24 flex-shrink-0 font-semibold text-gray-900 dark:text-white">≥ 17</div>
+                  <div>At or above low cutoff</div>
+                </div>
+              </div>
+            </section>
+            <section>
+              <h3 className="mb-3 text-lg font-semibold text-gray-900 dark:text-white">FFMI Ranges - Women</h3>
+              <div className="space-y-2">
+                <div className="flex items-center gap-3 rounded-lg border border-yellow-200 bg-yellow-50 p-3 dark:border-yellow-700 dark:bg-yellow-900/20">
+                  <div className="w-24 flex-shrink-0 font-semibold text-gray-900 dark:text-white">&lt; 15</div>
+                  <div>Below low cutoff</div>
+                </div>
+                <div className="flex items-center gap-3 rounded-lg border border-blue-200 bg-blue-50 p-3 dark:border-blue-700 dark:bg-blue-900/20">
+                  <div className="w-24 flex-shrink-0 font-semibold text-gray-900 dark:text-white">≥ 15</div>
+                  <div>At or above low cutoff</div>
+                </div>
+              </div>
+              <p className="mt-2 text-xs">
+                Values are in kg/m². The comparison uses the unrounded estimate. If adult age or biological
+                sex is unavailable, the reference is not applied. The low cutoffs come from an ESPEN
+                nutrition assessment, not fitness standards; being above them does not guarantee health or fitness.
+              </p>
+            </section>
+            <p>
+              For context, one study of healthy Chinese adults reported mean FFMI values of 18.6 for males
+              and 15.7 for females. A range such as 17–20 for males is a broad, informal reference, not a
+              validated fitness grade. Higher FFMI alone does not establish athletic performance or drug use.
+            </p>
+            <div className="flex flex-wrap gap-x-4 gap-y-2">
+              <a href="https://pubmed.ncbi.nlm.nih.gov/25799486/" target="_blank" rel="noreferrer"
+                className="text-blue-600 underline dark:text-blue-400">
+                ESPEN consensus statement (2015)
+              </a>
+              <a href="https://pubmed.ncbi.nlm.nih.gov/30389251/" target="_blank" rel="noreferrer"
+                className="text-blue-600 underline dark:text-blue-400">
+                Adult population reference study (2019)
+              </a>
+            </div>
+          </div>
+        </Modal>
 
         <Modal
           isOpen={isCalorieEstimateInfoModalOpen}

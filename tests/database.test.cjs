@@ -96,6 +96,66 @@ test('RFM estimates use sex-specific adult equations and equivalent measurement 
   })), profile)), JSON.stringify([{ date: '2026-10-31', percentage: 24, method: 'rfm' }]));
 });
 
+test('FFMI uses logged body fat and converts weight and height units', () => {
+  const { calculateFatFreeMassIndex } = loadModule('lib/dashboardMetrics.ts', {
+    '@/lib/healthRisk': loadModule('lib/healthRisk.ts').exports,
+    '@/lib/weight': loadModule('lib/weight.ts').exports,
+    '@/lib/nutritionSummary': loadModule('lib/nutritionSummary.ts').exports,
+  }).exports;
+  const weight = { metric_type: 'weight', value: 80, unit: 'kg', date: '2026-11-30' };
+  const fat = { metric_type: 'body_fat_percentage', value: 20, unit: '%', date: '2026-11-29' };
+  const profile = { height: 200, height_unit: 'cm', age: 30, biological_sex: 'male' };
+  assert.equal(calculateFatFreeMassIndex(weight, fat, profile), 16);
+  assert.ok(Math.abs(calculateFatFreeMassIndex(
+    { ...weight, value: 80 / 0.45359237, unit: 'lbs' }, fat,
+    { ...profile, height: 200 / 2.54, height_unit: 'inches' },
+  ) - 16) < 1e-10);
+  assert.ok(Math.abs(calculateFatFreeMassIndex(
+    weight, fat, { ...profile, height: 200 / 30.48, height_unit: 'feet' },
+  ) - 16) < 1e-10);
+  for (const invalid of [undefined, { ...fat, value: 0 }, { ...fat, value: 100 }, { ...fat, value: NaN }, { ...fat, unit: 'kg' }]) {
+    assert.equal(calculateFatFreeMassIndex(weight, invalid, profile), undefined);
+  }
+  assert.equal(calculateFatFreeMassIndex({ ...weight, unit: 'stone' }, fat, profile), undefined);
+  assert.equal(calculateFatFreeMassIndex(weight, fat, { ...profile, height: 0 }), undefined);
+  assert.equal(calculateFatFreeMassIndex(weight, fat, { ...profile, height_unit: undefined }), undefined);
+});
+
+test('FFMI reference cutoffs are sex-specific and require adult age', () => {
+  const { getFatFreeMassIndexReference } = loadModule('lib/dashboardMetrics.ts', {
+    '@/lib/healthRisk': loadModule('lib/healthRisk.ts').exports,
+    '@/lib/weight': loadModule('lib/weight.ts').exports,
+    '@/lib/nutritionSummary': loadModule('lib/nutritionSummary.ts').exports,
+  }).exports;
+  const male = { age: 30, biological_sex: 'male' };
+  const female = { age: 30, biological_sex: 'female' };
+  assert.equal(getFatFreeMassIndexReference(16.99, male), 'below');
+  assert.equal(getFatFreeMassIndexReference(17, male), 'at-or-above');
+  assert.equal(getFatFreeMassIndexReference(14.99, female), 'below');
+  assert.equal(getFatFreeMassIndexReference(15, female), 'at-or-above');
+  assert.equal(getFatFreeMassIndexReference(16, { ...male, age: 17 }), 'unavailable');
+  assert.equal(getFatFreeMassIndexReference(16, { ...male, age: undefined }), 'unavailable');
+  assert.equal(getFatFreeMassIndexReference(16, { ...male, biological_sex: undefined }), 'unavailable');
+  assert.equal(getFatFreeMassIndexReference(undefined, male), 'unavailable');
+});
+
+test('seven-day weight low excludes old and future entries and converts units', () => {
+  const { getSevenDayLowestWeight } = loadModule('lib/dashboardMetrics.ts', {
+    '@/lib/healthRisk': loadModule('lib/healthRisk.ts').exports,
+    '@/lib/weight': loadModule('lib/weight.ts').exports,
+    '@/lib/nutritionSummary': loadModule('lib/nutritionSummary.ts').exports,
+  }).exports;
+  const entry = (date, value, unit = 'kg') => ({ date, value, unit, metric_type: 'weight' });
+  const today = new Date('2026-11-30T12:00:00Z');
+  const entries = [
+    entry('2026-11-23', 50), entry('2026-11-24', 80),
+    entry('2026-11-30', 75 / 0.45359237, 'lbs'), entry('2026-12-01', 40),
+    entry('2026-11-29', 1, 'stone'),
+  ];
+  assert.ok(Math.abs(getSevenDayLowestWeight(entries, today) - 75) < 1e-10);
+  assert.equal(getSevenDayLowestWeight([entries[0], entries[3]], today), undefined);
+});
+
 test('pool is lazy, requires configuration, and reuses connections across reloads', async () => {
   let count = 0;
   const calls = [];

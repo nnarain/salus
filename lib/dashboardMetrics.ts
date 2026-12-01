@@ -1,5 +1,5 @@
-import type { BiometricEntry, NutritionEntry } from '@/lib/types';
-import { poundsToKilograms } from '@/lib/weight';
+import type { BiometricEntry, NutritionEntry, UserProfile } from '@/lib/types';
+import { normalizeWeightToKilograms, poundsToKilograms } from '@/lib/weight';
 import { aggregateDailyNutrition } from '@/lib/nutritionSummary';
 import { getVisceralFatScaleRatio } from '@/lib/healthRisk';
 
@@ -21,6 +21,39 @@ export interface ThirtyDayWeightTrend {
 export type SummaryTone = 'green' | 'blue' | 'yellow' | 'red';
 
 export const CALORIE_BALANCE_TOLERANCE_KCAL = 100;
+
+export function calculateFatFreeMassIndex(
+  weight: BiometricEntry | undefined,
+  bodyFat: BiometricEntry | undefined,
+  profile: UserProfile | null,
+): number | undefined {
+  if (!weight || !bodyFat || !profile || !Number.isFinite(weight.value) || weight.value <= 0
+    || !Number.isFinite(bodyFat.value) || bodyFat.value <= 0 || bodyFat.value >= 100
+    || bodyFat.unit !== '%' || !Number.isFinite(profile.height) || !profile.height || profile.height <= 0) {
+    return undefined;
+  }
+  const weightKg = normalizeWeightToKilograms(weight.value, weight.unit);
+  const heightFactor = profile.height_unit
+    ? { cm: 0.01, inches: 0.0254, feet: 0.3048 }[profile.height_unit]
+    : undefined;
+  if (weightKg === null || heightFactor === undefined) return undefined;
+  const heightMetres = profile.height * heightFactor;
+  const ffmi = weightKg * (1 - bodyFat.value / 100) / (heightMetres * heightMetres);
+  return Number.isFinite(ffmi) ? ffmi : undefined;
+}
+
+export function getFatFreeMassIndexReference(
+  ffmi: number | undefined,
+  profile: UserProfile | null,
+): 'below' | 'at-or-above' | 'unavailable' {
+  if (ffmi === undefined || !Number.isFinite(ffmi) || !profile
+    || !Number.isFinite(profile.age) || profile.age! < 18
+    || (profile.biological_sex !== 'male' && profile.biological_sex !== 'female')) {
+    return 'unavailable';
+  }
+  const cutoff = profile.biological_sex === 'male' ? 17 : 15;
+  return ffmi < cutoff ? 'below' : 'at-or-above';
+}
 
 export function getVisceralFatScaleColor(ratio: number): string {
   return `hsl(${120 * (1 - ratio)}, 75%, 45%)`;
@@ -60,6 +93,18 @@ function dateOffset(date: Date, days: number): string {
 
 function utcToday(today: Date): Date {
   return new Date(`${dateKey(today)}T00:00:00Z`);
+}
+
+export function getSevenDayLowestWeight(entries: BiometricEntry[], today = new Date()): number | undefined {
+  const endDate = dateKey(utcToday(today));
+  const startDate = dateOffset(utcToday(today), -6);
+  const weights = entries.flatMap((entry) => {
+    if (entry.metric_type !== 'weight' || entry.date < startDate || entry.date > endDate
+      || !Number.isFinite(entry.value) || entry.value <= 0) return [];
+    const weightKg = normalizeWeightToKilograms(entry.value, entry.unit);
+    return weightKg === null ? [] : [weightKg];
+  });
+  return weights.length > 0 ? Math.min(...weights) : undefined;
 }
 
 export function getCalorieBalanceTone(estimatedBalanceKcal: number | null): SummaryTone {
