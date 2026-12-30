@@ -32,6 +32,7 @@ function route(name, query) {
     '@/lib/db': { query },
     '@/lib/weight': weight,
     '@/lib/bodyFat': loadModule('lib/bodyFat.ts').exports,
+    '@/lib/sleepSummary': loadModule('lib/sleepSummary.ts').exports,
   }).exports;
 }
 
@@ -1153,8 +1154,7 @@ test('sleep entry saves sleep session details with parameterized values', async 
   const handler = route('sleep', async (text, values) => {
     inserted = values;
     assert.match(text, /INSERT INTO sleep_entries/);
-    assert.match(text, /wake_date = \$1::date/);
-    assert.match(text, /SELECT \$1::date, \$2/);
+    assert.match(text, /VALUES \(\$1, \$2, \$3, \$4, \$5, \$6\)/);
     assert.match(text, /RETURNING \*/);
     return [sleepEntry];
   });
@@ -1182,42 +1182,287 @@ test('sleep entry validates duration, times, and restedness before querying', as
   assert.equal((await handler.POST(postRequest({ ...validEntry, restedness: 6 }))).status, 400);
 });
 
-test('sleep entry defaults duration, accepts null restedness, and updates by wake date', async () => {
-  let inserted;
+test('sleep entries on the same wake date are independent and duration defaults to elapsed time', async () => {
+  const inserted = [];
   const handler = route('sleep', async (text, values) => {
-    inserted = values;
-    assert.match(text, /pg_advisory_xact_lock/);
-    assert.match(text, /UPDATE sleep_entries/);
-    assert.match(text, /WHERE NOT EXISTS \(SELECT 1 FROM updated\)/);
+    inserted.push(Array.from(values));
+    assert.match(text, /INSERT INTO sleep_entries/);
+    assert.doesNotMatch(text, /UPDATE sleep_entries/);
     return [{ wake_date: values[0], sleep_duration_minutes: values[3], restedness: values[4] }];
   });
   const response = await handler.POST(postRequest({
     wake_date: '2026-10-31', bedtime: '23:00', wake_time: '07:00', restedness: null,
   }));
+  const nap = await handler.POST(postRequest({
+    wake_date: '2026-10-31', bedtime: '16:00', wake_time: '17:00',
+  }));
 
   assert.equal(response.status, 201);
-  assert.deepEqual(Array.from(inserted), ['2026-10-31', '23:00', '07:00', 480, null, null]);
+  assert.equal(nap.status, 201);
+  assert.deepEqual(inserted, [
+    ['2026-10-31', '23:00', '07:00', 480, null, null],
+    ['2026-10-31', '16:00', '17:00', 60, null, null],
+  ]);
   assert.deepEqual((await response.json()).data, [
     { wake_date: '2026-10-31', sleep_duration_minutes: 480, restedness: null },
   ]);
 });
 
-test('sleep duration summaries aggregate by wake date and use age-appropriate target bands', () => {
+test('sleep timing classifies sessions by the majority of their elapsed interval', () => {
+  const { isNighttimeSleep, sleepIntervalMinutes } = loadModule('lib/sleepSummary.ts').exports;
+  assert.equal(isNighttimeSleep('21:30', '06:30'), true);
+  assert.equal(isNighttimeSleep('16:00', '17:00'), false);
+  assert.equal(isNighttimeSleep('09:30:00', '10:30:00'), false);
+  assert.equal(isNighttimeSleep('09:29', '10:30'), true);
+  assert.equal(isNighttimeSleep('21:30', '22:29'), false);
+  assert.equal(isNighttimeSleep('21:30', '22:31'), true);
+  assert.equal(isNighttimeSleep('00:00', '00:00'), false);
+  assert.equal(sleepIntervalMinutes('23:30', '00:15'), 45);
+});
+
+test('sleep summaries sum nighttime sessions by wake date and exclude naps', () => {
   const { aggregateDailySleep, getSleepTargetBand } = loadModule('lib/sleepSummary.ts').exports;
   const summaries = aggregateDailySleep([
-    { wake_date: '2026-10-31', bedtime: '23:00', wake_time: '07:00', sleep_duration_minutes: 420 },
+    { wake_date: '2026-10-31', bedtime: '23:00', wake_time: '02:00', sleep_duration_minutes: 150 },
+    { wake_date: '2026-10-31', bedtime: '02:30', wake_time: '07:00', sleep_duration_minutes: 270 },
     { wake_date: '2026-10-31', bedtime: '14:00', wake_time: '14:30', sleep_duration_minutes: 30 },
     { wake_date: '2026-11-01', bedtime: '22:30', wake_time: '06:30', sleep_duration_minutes: 480 },
+    { wake_date: '2026-11-02', bedtime: '16:00', wake_time: '17:00', sleep_duration_minutes: 60 },
   ]);
 
   assert.equal(summaries.length, 2);
   assert.equal(summaries[0].wakeDate, '2026-10-31');
-  assert.equal(summaries[0].sleepHours, 3.75);
+  assert.equal(summaries[0].sleepHours, 7);
   assert.equal(summaries[0].entryCount, 2);
   assert.equal(getSleepTargetBand(35).maximumHours, 9);
   assert.equal(getSleepTargetBand(70).maximumHours, 8);
   assert.equal(getSleepTargetBand(16), null);
   assert.equal(getSleepTargetBand(undefined).minimumHours, 7);
+});
+
+test('wake-time deviation uses prior nighttime readings within 14 calendar days', () => {
+  const { getWakeTimeDeviations } = loadModule('lib/sleepSummary.ts').exports;
+  const session = (wake_date, bedtime, wake_time) => ({
+    wake_date, bedtime, wake_time, sleep_duration_minutes: 400,
+  });
+  const entries = [
+    session('2026-10-01', '23:00', '06:30'),
+    session('2026-10-03', '23:00', '06:30'),
+    session('2026-10-07', '23:00', '06:40'),
+    session('2026-10-14', '23:00', '07:00'),
+    session('2026-10-15', '23:00', '02:00'),
+    session('2026-10-15', '02:30', '07:00'),
+    session('2026-10-15', '16:00', '17:00'),
+    session('2026-10-16', '23:00', '06:30'),
+    session('2026-11-10', '23:00', '06:30'),
+  ];
+  const points = getWakeTimeDeviations(entries);
+  const byDate = Object.fromEntries(points.map((point) => [point.wakeDate, point]));
+  assert.equal(byDate['2026-10-14'].deviationMinutes, undefined);
+  assert.equal(byDate['2026-10-15'].priorReadings, 4);
+  assert.equal(byDate['2026-10-15'].wakeMinutes, 420);
+  assert.equal(byDate['2026-10-15'].referenceMinutes, 395);
+  assert.equal(byDate['2026-10-15'].deviationMinutes, 25);
+  assert.equal(byDate['2026-10-16'].priorReadings, 4);
+  assert.equal(byDate['2026-10-16'].referenceMinutes, 410);
+  assert.equal(byDate['2026-10-16'].deviationMinutes, -20);
+  assert.equal(byDate['2026-11-10'].deviationMinutes, undefined);
+});
+
+test('wake-time deviation compares times across midnight', () => {
+  const { getWakeTimeDeviations } = loadModule('lib/sleepSummary.ts').exports;
+  const entries = ['23:50', '00:10', '23:50', '00:10', '00:20'].map((wake_time, index) => ({
+    wake_date: `2026-10-0${index + 1}`,
+    bedtime: '22:30',
+    wake_time,
+    sleep_duration_minutes: 90,
+  }));
+  const last = getWakeTimeDeviations(entries).at(-1);
+  assert.equal(last.referenceMinutes, 0);
+  assert.equal(last.deviationMinutes, 20);
+});
+
+test('sleep plots align wake-time deviations with duration and retain baseline before the selected range', () => {
+  const React = require('react');
+  const { renderToStaticMarkup } = require('react-dom/server');
+  const sleepSummary = loadModule('lib/sleepSummary.ts').exports;
+  const chartRange = loadModule('lib/chartRange.ts').exports;
+  const charts = [];
+  let chart;
+  const Chart = loadModule('components/SleepDurationChart.tsx', {
+    '@/lib/sleepSummary': sleepSummary,
+    '@/lib/chartRange': chartRange,
+    recharts: {
+      ResponsiveContainer: ({ children }) => children,
+      ComposedChart: ({ data, children }) => { chart = { data }; charts.push(chart); return children; },
+      CartesianGrid: () => null,
+      XAxis: () => null,
+      YAxis: () => null,
+      ReferenceArea: () => null,
+      ReferenceLine: () => null,
+      Tooltip: ({ content }) => { chart.tooltip = content; return null; },
+      Line: () => null,
+    },
+  }).exports.default;
+  const rangeStart = chartRange.getChartRangeStart(1 / 12);
+  const dateAtOffset = (offset) => {
+    const date = new Date(rangeStart);
+    date.setDate(date.getDate() + offset);
+    return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+  };
+  const entry = (offset, wake_time, bedtime = '23:00') => ({
+    wake_date: dateAtOffset(offset), bedtime, wake_time, sleep_duration_minutes: 420,
+  });
+  const entries = [
+    entry(-14, '06:30'), entry(-10, '06:30'), entry(-5, '06:30'), entry(-1, '06:30'),
+    entry(0, '07:00'), entry(0, '17:00', '16:00'),
+  ];
+  const html = renderToStaticMarkup(React.createElement(Chart, {
+    entries, rangeYears: 1 / 12, loading: false,
+  }));
+  assert.match(html, /Wake-time deviation/);
+  assert.equal(charts.length, 2);
+  assert.equal(charts[0].data[0].sleepHours, 7);
+  assert.equal(charts[1].data[0].deviationMinutes, 30);
+  const tooltip = renderToStaticMarkup(React.cloneElement(charts[1].tooltip, {
+    active: true, payload: [{ payload: charts[1].data[0] }],
+  }));
+  assert.match(tooltip, /Prior 14-day median/);
+  assert.match(tooltip, /4 nights/);
+  assert.match(tooltip, /30 min later/);
+  const insufficient = renderToStaticMarkup(React.createElement(Chart, {
+    entries: [entry(0, '07:00')], rangeYears: 1 / 12, loading: false,
+  }));
+  assert.match(insufficient, /No wake times with enough prior nights/);
+});
+
+test('experimental sleep-pressure proxy builds while awake and responds to nap timing and length', () => {
+  const insights = loadModule('lib/insights.ts', {
+    '@/lib/sleepSummary': loadModule('lib/sleepSummary.ts').exports,
+    '@/lib/stressSummary': {},
+    '@/lib/nutritionSummary': {},
+    '@/lib/weight': {},
+    '@/lib/calorieEstimate': {},
+  }).exports;
+  const night = (wake_date) => ({
+    wake_date, bedtime: '22:30', wake_time: '06:30', sleep_duration_minutes: 480,
+  });
+  const nap = (bedtime, wake_time, duration) => ({
+    wake_date: '2026-10-01', bedtime, wake_time, sleep_duration_minutes: duration,
+  });
+  const pressure = (...naps) => insights.buildSleepPressureTimeline([
+    night('2026-10-01'), ...naps, night('2026-10-02'),
+  ])[1];
+  assert.equal(pressure().pressure, 1);
+  assert.equal(pressure(nap('11:00', '12:00', 60)).pressure, 0.796875);
+  const late = pressure(nap('16:00', '17:00', 60));
+  assert.equal(late.pressure, 0.640625);
+  assert.equal(late.awakeHours, 15);
+  assert.equal(late.sleepHours, 8);
+  assert.equal(late.naps[0].durationMinutes, 60);
+  assert.ok(Math.abs(pressure(nap('16:00', '21:00', 300)).pressure - 0.1123046875) < 1e-10);
+  assert.equal(pressure(nap('16:00', '17:00', 30)).pressure, (10 / 16) * Math.SQRT1_2 + 5.5 / 16);
+});
+
+test('experimental sleep-pressure proxy leaves gaps for missing nights and conflicting naps', () => {
+  const insights = loadModule('lib/insights.ts', {
+    '@/lib/sleepSummary': loadModule('lib/sleepSummary.ts').exports,
+    '@/lib/stressSummary': {},
+    '@/lib/nutritionSummary': {},
+    '@/lib/weight': {},
+    '@/lib/calorieEstimate': {},
+  }).exports;
+  const night = (wake_date) => ({
+    wake_date, bedtime: '22:30', wake_time: '06:30', sleep_duration_minutes: 480,
+  });
+  const nap = (bedtime, wake_time, sleep_duration_minutes) => ({
+    wake_date: '2026-10-01', bedtime, wake_time, sleep_duration_minutes,
+  });
+  const missing = insights.buildSleepPressureTimeline([night('2026-10-01'), night('2026-10-03')]);
+  assert.equal(missing[1].pressure, undefined);
+  assert.match(missing[1].unavailableReason, /Previous night/);
+  for (const naps of [
+    [nap('16:00', '17:00', 61)],
+    [nap('16:00', '17:00', 60), nap('16:30', '17:30', 60)],
+  ]) {
+    const points = insights.buildSleepPressureTimeline([night('2026-10-01'), ...naps, night('2026-10-02')]);
+    assert.equal(points[1].pressure, undefined);
+    assert.match(points[1].unavailableReason, /inconsistent/);
+  }
+});
+
+test('sleep-pressure insight displays nighttime outcomes and modeled regions for the following wake date', () => {
+  const React = require('react');
+  const { renderToStaticMarkup } = require('react-dom/server');
+  const sleepSummary = loadModule('lib/sleepSummary.ts').exports;
+  const insights = loadModule('lib/insights.ts', {
+    '@/lib/sleepSummary': sleepSummary,
+    '@/lib/stressSummary': {},
+    '@/lib/nutritionSummary': {},
+    '@/lib/weight': {},
+    '@/lib/calorieEstimate': {},
+  }).exports;
+  let chart;
+  const Chart = loadModule('components/SleepPressureInsightChart.tsx', {
+    '@/lib/insights': insights,
+    '@/lib/chartRange': loadModule('lib/chartRange.ts').exports,
+    '@/lib/sleepSummary': sleepSummary,
+    recharts: {
+      ResponsiveContainer: ({ children }) => children,
+      ComposedChart: ({ data, children }) => { chart = { data, areas: [], lines: [] }; return children; },
+      CartesianGrid: () => null,
+      XAxis: () => null,
+      YAxis: () => null,
+      ReferenceArea: (props) => { chart.areas.push(props); return null; },
+      ReferenceLine: () => null,
+      Tooltip: ({ content }) => { chart.tooltip = content; return null; },
+      Line: (props) => { chart.lines.push(props); return null; },
+    },
+  }).exports.default;
+  const date = (offset) => {
+    const value = new Date();
+    value.setDate(value.getDate() + offset);
+    return `${value.getFullYear()}-${String(value.getMonth() + 1).padStart(2, '0')}-${String(value.getDate()).padStart(2, '0')}`;
+  };
+  const night = (wake_date) => ({ wake_date, bedtime: '22:30', wake_time: '06:30', sleep_duration_minutes: 480 });
+  const entries = [
+    night(date(-1)),
+    { wake_date: date(-1), bedtime: '16:00', wake_time: '17:00', sleep_duration_minutes: 60 },
+    night(date(0)),
+  ];
+  const html = renderToStaticMarkup(React.createElement(Chart, { entries, rangeYears: 'all', loading: false }));
+  assert.match(html, /Experimental/);
+  assert.match(html, /unrecorded naps are not included/);
+  assert.equal(chart.areas.length, 1);
+  assert.equal(chart.areas[0].x1, Date.parse(`${date(0)}T00:00:00Z`));
+  assert.equal(chart.data.at(-1).sleepHours, 8);
+  assert.equal(chart.data.at(-1).pressure, 0.640625);
+  assert.equal(chart.lines[0].dataKey, 'sleepHours');
+  assert.equal(chart.lines[1].dataKey, 'wakeDeviationMinutes');
+  const tooltip = renderToStaticMarkup(React.cloneElement(chart.tooltip, {
+    active: true, payload: [{ payload: chart.data.at(-1) }],
+  }));
+  assert.match(tooltip, /Pressure proxy at sleep start: 64%/);
+  assert.match(tooltip, /Nap: 16:00–17:00/);
+  assert.equal(renderToStaticMarkup(React.cloneElement(chart.tooltip, {
+    active: true, payload: [{ payload: { wakeDate: date(0) } }],
+  })), '');
+  const preview = renderToStaticMarkup(React.createElement(Chart, { entries: [], rangeYears: 'all', loading: false }));
+  assert.match(preview, /Sample preview/);
+  assert.match(preview, /Sample entries are fictional and are not saved/);
+  assert.match(preview, /Show actual data/);
+  assert.equal(chart.data.length, 60);
+  assert.ok(chart.data.some((point) => point.pressure < 0.5));
+  assert.ok(chart.data.some((point) => point.pressure > 0.9));
+  assert.ok(chart.data.some((point) => point.wakeDeviationMinutes !== 0));
+  assert.ok(new Set(chart.data.map((point) => point.sleepHours)).size > 1);
+  const sampleTooltip = renderToStaticMarkup(React.cloneElement(chart.tooltip, {
+    active: true, payload: [{ payload: chart.data.at(-1) }],
+  }));
+  assert.match(sampleTooltip, /Sample data/);
+  const unavailable = renderToStaticMarkup(React.createElement(Chart, { entries: null, rangeYears: 'all', loading: false }));
+  assert.match(unavailable, /Sleep data is unavailable/);
+  assert.doesNotMatch(unavailable, /Sample preview/);
 });
 
 test('nutrition entries save independent quality-tagged rows and parameterize notes', async () => {
@@ -1603,6 +1848,7 @@ test('insight helpers pair prior-day stress with wake-date sleep and estimate da
   }).exports;
   const pairs = insights.pairSleepWithPriorDayStress([
     { wake_date: '2026-10-31', bedtime: '23:00', wake_time: '07:00', sleep_duration_minutes: 420 },
+    { wake_date: '2026-10-31', bedtime: '16:00', wake_time: '17:00', sleep_duration_minutes: 60 },
   ], [
     { date: '2026-10-30', stress_level: 8 },
   ]);

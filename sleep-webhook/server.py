@@ -18,7 +18,7 @@ from zoneinfo import ZoneInfo
 API_URL = os.environ.get("HEALTH_TRACKER_API_URL", "http://localhost:3000").rstrip("/")
 TIMEZONE = ZoneInfo(os.environ.get("TZ", "UTC"))
 STATE_FILE = Path(os.environ.get("STATE_FILE", "/data/state.json"))
-MIN_SLEEP_MINUTES = int(os.environ.get("MIN_SLEEP_MINUTES", "120"))
+MIN_SLEEP_MINUTES = int(os.environ.get("MIN_SLEEP_MINUTES", "1"))
 PORT = int(os.environ.get("PORT", "8000"))
 MAX_BODY_BYTES = 4096
 
@@ -59,15 +59,11 @@ def log_sleep(started: float, stopped: float, paused_seconds: float) -> None:
     bed = datetime.fromtimestamp(started, TIMEZONE)
     wake = datetime.fromtimestamp(stopped, TIMEZONE)
     wake_date = wake.date().isoformat()
-    # POST /api/sleep replaces the day's entry, so keep anything logged by hand.
-    existing = next((e for e in api("GET", "sleep")["data"] if e["wake_date"][:10] == wake_date), {})
     entry = {
         "wake_date": wake_date,
         "bedtime": bed.strftime("%H:%M"),
         "wake_time": wake.strftime("%H:%M"),
         "sleep_duration_minutes": minutes,
-        "restedness": existing.get("restedness"),
-        "notes": existing.get("notes"),
     }
     try:
         api("POST", "sleep", entry)
