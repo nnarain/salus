@@ -215,7 +215,7 @@ async def get_nutrition(start_date: str | None = None, end_date: str | None = No
 
 @mcp.tool()
 async def get_summary(days: int = 7) -> dict:
-    """Get averages across all tracked data for the last N days (including today)."""
+    """Get averages across tracked data for the last N days. Sleep averages are per session, including naps."""
     start, end = window(None, None, days)
     data = await load_all()
     biometrics = [r for r in data["biometrics"] if in_range(r["date"], start, end)]
@@ -514,7 +514,7 @@ async def add_sleep(
     sleep_duration_minutes: int | None = None,
     notes: str | None = None,
 ) -> dict:
-    """Log a night of sleep, keyed by the date the user woke up.
+    """Log a sleep session or nap, keyed by the date the user woke up. Each call creates an entry.
 
     bedtime/wake_time are 24h HH:MM; rough estimates are fine. Duration defaults to the time
     between them; pass it explicitly if the user was awake for part of the night.

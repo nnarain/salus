@@ -22,6 +22,7 @@ import WeeklyStressChart from '@/components/WeeklyStressChart';
 import SleepDurationChart from '@/components/SleepDurationChart';
 import CalorieWeightInsightChart from '@/components/CalorieWeightInsightChart';
 import SleepStressInsightChart from '@/components/SleepStressInsightChart';
+import SleepPressureInsightChart from '@/components/SleepPressureInsightChart';
 import WeightStressInsightChart from '@/components/WeightStressInsightChart';
 import ChartRangeControl from '@/components/ChartRangeControl';
 import type { ActivityEntry, BiometricEntry, BodyFatEstimate, NutritionEntry, SleepEntry, StressEntry, UserProfile } from '@/lib/types';
@@ -932,6 +933,7 @@ export default function Home() {
               rangeYears={activeChartRangeYears}
               age={profile?.age}
             />
+            <SleepPressureInsightChart entries={sleepEntries} rangeYears={activeChartRangeYears} loading={loading} />
           </div>
         )}
 

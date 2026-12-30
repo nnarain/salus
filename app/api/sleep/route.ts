@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { query } from '@/lib/db';
 import type { SleepEntry } from '@/lib/types';
+import { sleepIntervalMinutes } from '@/lib/sleepSummary';
 
 type SleepEntryInput = Omit<SleepEntry, 'sleep_duration_minutes'> & { sleep_duration_minutes?: number };
 
@@ -12,14 +13,6 @@ function isValidDate(value: string): boolean {
 
 function isValidTime(value: string): boolean {
   return /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(value);
-}
-
-function durationBetweenTimes(bedtime: string, wakeTime: string): number {
-  const minutes = (time: string) => {
-    const [hours, remainder] = time.split(':').map(Number);
-    return hours * 60 + remainder;
-  };
-  return (minutes(wakeTime) - minutes(bedtime) + 1440) % 1440 || 1440;
 }
 
 export async function POST(request: NextRequest) {
@@ -40,7 +33,7 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const sleepDurationMinutes = body.sleep_duration_minutes ?? durationBetweenTimes(body.bedtime, body.wake_time);
+    const sleepDurationMinutes = body.sleep_duration_minutes ?? sleepIntervalMinutes(body.bedtime, body.wake_time);
     if (!Number.isInteger(sleepDurationMinutes) || sleepDurationMinutes < 1 || sleepDurationMinutes > 1440) {
       return NextResponse.json(
         { error: 'Sleep duration must be between 1 and 1440 minutes' },
@@ -56,28 +49,10 @@ export async function POST(request: NextRequest) {
     }
 
     const data = await query<SleepEntry>(
-      `WITH date_lock AS MATERIALIZED (
-         SELECT pg_advisory_xact_lock(hashtext($1::text))
-       ), updated AS (
-         UPDATE sleep_entries
-         SET bedtime = $2, wake_time = $3, sleep_duration_minutes = $4, restedness = $5, notes = $6
-         WHERE id = (
-           SELECT id FROM sleep_entries, date_lock
-           WHERE wake_date = $1::date
-           ORDER BY created_at DESC, id DESC
-           LIMIT 1
-         )
-         RETURNING *
-       ), inserted AS (
-         INSERT INTO sleep_entries
-           (wake_date, bedtime, wake_time, sleep_duration_minutes, restedness, notes)
-         SELECT $1::date, $2, $3, $4, $5, $6
-         WHERE NOT EXISTS (SELECT 1 FROM updated)
-         RETURNING *
-       )
-       SELECT * FROM updated
-       UNION ALL
-       SELECT * FROM inserted`,
+      `INSERT INTO sleep_entries
+         (wake_date, bedtime, wake_time, sleep_duration_minutes, restedness, notes)
+       VALUES ($1, $2, $3, $4, $5, $6)
+       RETURNING *`,
       [body.wake_date, body.bedtime, body.wake_time, sleepDurationMinutes,
         body.restedness ?? null, body.notes || null],
     );
@@ -98,7 +73,7 @@ export async function POST(request: NextRequest) {
 export async function GET() {
   try {
     const data = await query<SleepEntry>(
-      'SELECT * FROM sleep_entries ORDER BY wake_date DESC LIMIT 500',
+      'SELECT * FROM sleep_entries ORDER BY wake_date DESC, wake_time DESC, created_at DESC LIMIT 5000',
     );
 
     return NextResponse.json({ data }, { status: 200 });

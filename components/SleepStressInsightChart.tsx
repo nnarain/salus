@@ -92,7 +92,7 @@ export default function SleepStressInsightChart({
         <span className="text-sm text-gray-500 dark:text-gray-400">{pairs.length} paired {pairs.length === 1 ? 'day' : 'days'}</span>
       </div>
       <p className="mb-4 text-sm text-gray-600 dark:text-gray-400">
-        Prior-day stress versus sleep duration the following morning. This shows an observed association, not causation.
+        Prior-day stress versus nighttime sleep duration the following morning; daytime sleep is excluded. This shows an observed association, not causation.
       </p>
 
       {pairs.length === 0 ? (

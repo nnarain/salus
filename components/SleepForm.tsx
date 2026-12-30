@@ -2,19 +2,23 @@
 
 import { useState } from 'react';
 import type { SleepEntry } from '@/lib/types';
+import { sleepIntervalMinutes } from '@/lib/sleepSummary';
 
 interface SleepFormProps {
   onSuccess?: () => void;
 }
 
 export default function SleepForm({ onSuccess }: SleepFormProps = {}) {
-  const [formData, setFormData] = useState({
-    wake_date: new Date().toISOString().split('T')[0],
-    bedtime: '23:00',
-    wake_time: '07:00',
-    sleep_duration_hours: '8',
-    restedness: '',
-    notes: '',
+  const [formData, setFormData] = useState(() => {
+    const today = new Date();
+    return {
+      wake_date: `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`,
+      bedtime: '23:00',
+      wake_time: '07:00',
+      sleep_duration_hours: '8',
+      restedness: '',
+      notes: '',
+    };
   });
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [message, setMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
@@ -60,7 +64,14 @@ export default function SleepForm({ onSuccess }: SleepFormProps = {}) {
 
   const handleChange = (event: React.ChangeEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>) => {
     const { name, value } = event.target;
-    setFormData((previous) => ({ ...previous, [name]: value }));
+    setFormData((previous) => {
+      const next = { ...previous, [name]: value };
+      if ((name === 'bedtime' || name === 'wake_time')
+        && /^\d{2}:\d{2}$/.test(next.bedtime) && /^\d{2}:\d{2}$/.test(next.wake_time)) {
+        next.sleep_duration_hours = String(Number((sleepIntervalMinutes(next.bedtime, next.wake_time) / 60).toFixed(2)));
+      }
+      return next;
+    });
   };
 
   return (
@@ -78,13 +89,13 @@ export default function SleepForm({ onSuccess }: SleepFormProps = {}) {
           required
           className="w-full rounded-lg border border-gray-300 px-4 py-2 dark:border-gray-600 dark:bg-gray-700 dark:text-white"
         />
-        <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">Use the morning this sleep session ended.</p>
+        <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">Use the date this sleep session ended, including for naps.</p>
       </div>
 
       <div className="grid grid-cols-2 gap-4">
         <div>
           <label htmlFor="bedtime" className="mb-2 block text-sm font-medium text-gray-700 dark:text-gray-300">
-            Bedtime
+            Sleep start
           </label>
           <input
             type="time"
@@ -122,12 +133,13 @@ export default function SleepForm({ onSuccess }: SleepFormProps = {}) {
           name="sleep_duration_hours"
           value={formData.sleep_duration_hours}
           onChange={handleChange}
-          min="0.25"
+          min="0.01"
           max="24"
-          step="0.25"
+          step="any"
           required
           className="w-full rounded-lg border border-gray-300 px-4 py-2 dark:border-gray-600 dark:bg-gray-700 dark:text-white"
         />
+        <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">Recalculated when times change; adjust if you were awake during the session.</p>
       </div>
 
       <div>

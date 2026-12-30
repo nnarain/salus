@@ -1,6 +1,6 @@
 import type { BiometricEntry, NutritionEntry, SleepEntry, StressEntry, UserProfile } from '@/lib/types';
 import { estimateMaintenanceForWeightKg } from '@/lib/calorieEstimate';
-import { aggregateDailySleep } from '@/lib/sleepSummary';
+import { aggregateDailySleep, getWakeTimeDeviations, isNighttimeSleep, sleepIntervalMinutes } from '@/lib/sleepSummary';
 import { aggregateDailyStress } from '@/lib/stressSummary';
 import { aggregateDailyNutrition } from '@/lib/nutritionSummary';
 import { poundsToKilograms } from '@/lib/weight';
@@ -12,6 +12,99 @@ export interface SleepStressPair {
   sleepHours: number;
   stressReadings: number;
   sleepReadings: number;
+}
+
+export interface SleepPressurePoint {
+  wakeDate: string;
+  timestamp: number;
+  sleepHours: number;
+  wakeDeviationMinutes?: number;
+  pressure?: number;
+  awakeHours?: number;
+  naps: Array<{ start: string; end: string; durationMinutes: number }>;
+  unavailableReason?: string;
+}
+
+interface SleepInterval {
+  start: number;
+  end: number;
+  entry: SleepEntry;
+}
+
+function sleepInterval(entry: SleepEntry): SleepInterval {
+  const [hours, minutes] = entry.wake_time.split(':').map(Number);
+  const end = dateToUtcDay(entry.wake_date) / 60000 + hours * 60 + minutes;
+  return { start: end - sleepIntervalMinutes(entry.bedtime, entry.wake_time), end, entry };
+}
+
+export function buildSleepPressureTimeline(entries: SleepEntry[]): SleepPressurePoint[] {
+  const nights = new Map<string, { start: number; end: number; durationMinutes: number }>();
+  const naps: SleepInterval[] = [];
+  entries.forEach((entry) => {
+    const interval = sleepInterval(entry);
+    if (!isNighttimeSleep(entry.bedtime, entry.wake_time)) {
+      naps.push(interval);
+      return;
+    }
+    const date = entry.wake_date.slice(0, 10);
+    const night = nights.get(date);
+    if (night) {
+      night.start = Math.min(night.start, interval.start);
+      night.end = Math.max(night.end, interval.end);
+      night.durationMinutes += entry.sleep_duration_minutes;
+    } else {
+      nights.set(date, { start: interval.start, end: interval.end, durationMinutes: entry.sleep_duration_minutes });
+    }
+  });
+  naps.sort((a, b) => a.start - b.start);
+  const deviations = new Map(getWakeTimeDeviations(entries).map((point) => [point.wakeDate, point.deviationMinutes]));
+  const dates = Array.from(nights.keys()).sort();
+
+  return dates.map((wakeDate, index) => {
+    const night = nights.get(wakeDate)!;
+    const point: SleepPressurePoint = {
+      wakeDate,
+      timestamp: dateToUtcDay(wakeDate) + 43200000,
+      sleepHours: night.durationMinutes / 60,
+      wakeDeviationMinutes: deviations.get(wakeDate),
+      naps: [],
+    };
+    const previousDate = dates[index - 1];
+    if (!previousDate || dateToUtcDay(wakeDate) - dateToUtcDay(previousDate) !== 86400000) {
+      point.unavailableReason = 'Previous night not recorded';
+      return point;
+    }
+    const previous = nights.get(previousDate)!;
+    if (night.start <= previous.end || night.start - previous.end > 1440) {
+      point.unavailableReason = 'Sleep intervals overlap or are more than 24 hours apart';
+      return point;
+    }
+    const relevantNaps = naps.filter((nap) => nap.start < night.start && nap.end > previous.end);
+    let cursor = previous.end;
+    let pressure = 0;
+    let awakeMinutes = 0;
+    for (const nap of relevantNaps) {
+      if (nap.start < cursor || nap.end > night.start
+        || nap.entry.sleep_duration_minutes > nap.end - nap.start) {
+        point.unavailableReason = 'Overlapping or inconsistent sleep entries';
+        return point;
+      }
+      const awakeBeforeNap = nap.end - cursor - nap.entry.sleep_duration_minutes;
+      awakeMinutes += awakeBeforeNap;
+      pressure = Math.min(1, pressure + awakeBeforeNap / 960);
+      pressure *= Math.pow(0.5, nap.entry.sleep_duration_minutes / 60);
+      cursor = nap.end;
+      point.naps.push({
+        start: nap.entry.bedtime.slice(0, 5),
+        end: nap.entry.wake_time.slice(0, 5),
+        durationMinutes: nap.entry.sleep_duration_minutes,
+      });
+    }
+    awakeMinutes += night.start - cursor;
+    point.awakeHours = awakeMinutes / 60;
+    point.pressure = Math.min(1, pressure + (night.start - cursor) / 960);
+    return point;
+  });
 }
 
 export interface DailyCalorieBalancePoint {

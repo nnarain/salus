@@ -6,13 +6,14 @@ import {
   ComposedChart,
   Line,
   ReferenceArea,
+  ReferenceLine,
   ResponsiveContainer,
   Tooltip,
   XAxis,
   YAxis,
 } from 'recharts';
 import type { SleepEntry } from '@/lib/types';
-import { aggregateDailySleep, getSleepTargetBand } from '@/lib/sleepSummary';
+import { aggregateDailySleep, getSleepTargetBand, getWakeTimeDeviations } from '@/lib/sleepSummary';
 import type { SleepTargetBand } from '@/lib/sleepSummary';
 import { getChartRangeLabel, getChartRangeStart } from '@/lib/chartRange';
 
@@ -27,6 +28,10 @@ interface SleepChartPoint {
   date: string;
   sleepHours?: number;
   sevenDayAverage?: number;
+  wakeMinutes?: number;
+  referenceMinutes?: number;
+  deviationMinutes?: number;
+  priorReadings?: number;
 }
 
 interface SleepTooltipProps {
@@ -61,6 +66,7 @@ function createSampleEntries(rangeYears: number | 'all'): SleepEntry[] {
   const today = new Date();
   today.setHours(0, 0, 0, 0);
   const durationPattern = [420, 465, 390, 510, 435, 555, 405, 480, 450, 375, 495, 435, 525, 400];
+  const wakePattern = ['06:35', '06:45', '06:55', '07:05', '07:15', '07:25'];
 
   return Array.from({ length: dayCount }, (_, index) => {
     const wakeDate = new Date(today);
@@ -70,10 +76,37 @@ function createSampleEntries(rangeYears: number | 'all'): SleepEntry[] {
     return {
       wake_date: dateToString(wakeDate),
       bedtime: '23:00',
-      wake_time: '07:00',
+      wake_time: wakePattern[index % wakePattern.length],
       sleep_duration_minutes: sleepDuration,
     };
   });
+}
+
+function formatClockTime(minutes: number): string {
+  return new Date(2000, 0, 1, Math.floor(minutes / 60), minutes % 60).toLocaleTimeString(undefined, {
+    hour: 'numeric',
+    minute: '2-digit',
+  });
+}
+
+function WakeTimeTooltip({ active, payload }: Omit<SleepTooltipProps, 'targetBand'>) {
+  const point = payload?.[0]?.payload;
+  if (!active || !point || point.wakeMinutes === undefined
+    || point.referenceMinutes === undefined || point.deviationMinutes === undefined) return null;
+
+  const deviation = point.deviationMinutes;
+  return (
+    <div className="rounded-lg border border-gray-200/60 bg-white/70 p-3 text-sm shadow-lg backdrop-blur-sm dark:border-gray-600/60 dark:bg-gray-800/70">
+      <p className="mb-2 font-semibold text-gray-900 dark:text-white">{formatDate(point.date)}</p>
+      <p className="text-gray-700 dark:text-gray-300">Wake time: {formatClockTime(point.wakeMinutes)}</p>
+      <p className="text-gray-700 dark:text-gray-300">
+        Prior 14-day median: {formatClockTime(point.referenceMinutes)} ({point.priorReadings} nights)
+      </p>
+      <p className="text-gray-700 dark:text-gray-300">
+        {deviation === 0 ? 'Same as median' : `${Math.abs(deviation)} min ${deviation < 0 ? 'earlier' : 'later'}`}
+      </p>
+    </div>
+  );
 }
 
 function getDailySleepColor(hours: number, targetBand: SleepTargetBand | null): string {
@@ -147,11 +180,13 @@ function SleepDurationChart({ entries, rangeYears, age, loading }: SleepDuration
     const endDate = dateToString(today);
     const rangedEntries = sourceEntries.filter((entry) => entry.wake_date >= startDate && entry.wake_date <= endDate);
     const nightlyByDate = new Map(aggregateDailySleep(rangedEntries).map((summary) => [summary.wakeDate, summary.sleepHours]));
+    const wakeByDate = new Map(getWakeTimeDeviations(sourceEntries).map((day) => [day.wakeDate, day]));
     const chartData: SleepChartPoint[] = [];
 
     for (const date = new Date(start); date <= today; date.setDate(date.getDate() + 1)) {
       const currentDate = dateToString(date);
       const sleepHours = nightlyByDate.get(currentDate);
+      const wake = wakeByDate.get(currentDate);
       const weekStart = new Date(date);
       weekStart.setDate(weekStart.getDate() - 6);
       const sevenDayReadings = [];
@@ -164,6 +199,10 @@ function SleepDurationChart({ entries, rangeYears, age, loading }: SleepDuration
       chartData.push({
         date: currentDate,
         sleepHours,
+        wakeMinutes: wake?.wakeMinutes,
+        referenceMinutes: wake?.referenceMinutes,
+        deviationMinutes: wake?.deviationMinutes,
+        priorReadings: wake?.priorReadings,
         sevenDayAverage: sevenDayReadings.length >= 4
           ? Number((sevenDayReadings.reduce((total, value) => total + value, 0) / sevenDayReadings.length).toFixed(2))
           : undefined,
@@ -192,6 +231,10 @@ function SleepDurationChart({ entries, rangeYears, age, loading }: SleepDuration
   }
 
   const tickInterval = Math.max(1, Math.floor(chartData.length / 8));
+  const wakeDeviationExtent = Math.max(30, Math.ceil(
+    chartData.reduce((maximum, point) => Math.max(maximum, Math.abs(point.deviationMinutes ?? 0)), 0) / 30,
+  ) * 30);
+  const hasWakeDeviations = chartData.some((point) => point.deviationMinutes !== undefined);
 
   return (
     <section className="rounded-lg bg-white p-8 shadow-lg dark:bg-gray-800">
@@ -208,7 +251,7 @@ function SleepDurationChart({ entries, rangeYears, age, loading }: SleepDuration
       </div>
       <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
         <p className="text-sm text-gray-600 dark:text-gray-400">
-          Nightly duration and 7-day average. Longer sleep is not automatically worse.
+          Nighttime duration and 7-day average; daytime sleep is excluded. Longer sleep is not automatically worse.
           {hasSampleData && ' Example values only; they are not saved.'}
         </p>
         <div className="flex flex-wrap gap-3 text-xs text-gray-600 dark:text-gray-300">
@@ -283,6 +326,50 @@ function SleepDurationChart({ entries, rangeYears, age, loading }: SleepDuration
             : `Guide shown for age ${age}: ${targetBand.minimumHours}–${targetBand.maximumHours} hours.`
           : `Showing ${startDate} through ${endDate}; the target band is not set for this age.`}
       </p>
+      <div className="mt-8 border-t border-gray-200 pt-6 dark:border-gray-700">
+        <h3 className="mb-2 text-xl font-bold text-gray-900 dark:text-white">Wake-time deviation</h3>
+        <p className="mb-4 text-sm text-gray-600 dark:text-gray-400">
+          Minutes earlier or later than your median wake time over the previous 14 days. Requires at least 4 prior nights.
+          Daytime sleep is excluded; zero means the same as your median.
+          {hasSampleData && ' Example values only; they are not saved.'}
+        </p>
+        {hasWakeDeviations ? (
+          <ResponsiveContainer width="100%" height={280}>
+            <ComposedChart data={chartData} margin={{ top: 8, right: 12, bottom: 8, left: 8 }}>
+              <CartesianGrid strokeDasharray="3 3" />
+              <XAxis
+                dataKey="date"
+                tickFormatter={(value: string) => new Date(`${value}T12:00:00`).toLocaleDateString(undefined, { month: 'short', year: '2-digit' })}
+                tick={{ fontSize: 11 }}
+                interval={tickInterval}
+                minTickGap={32}
+              />
+              <YAxis
+                domain={[-wakeDeviationExtent, wakeDeviationExtent]}
+                ticks={[-wakeDeviationExtent, 0, wakeDeviationExtent]}
+                tickFormatter={(value: number) => `${value > 0 ? '+' : ''}${value}m`}
+                label={{ value: 'Minutes from median', angle: -90, position: 'insideLeft' }}
+              />
+              <ReferenceLine y={0} stroke="#64748b" strokeDasharray="4 4" />
+              <Tooltip content={<WakeTimeTooltip />} />
+              <Line
+                type="linear"
+                dataKey="deviationMinutes"
+                name="Wake-time deviation"
+                stroke="#7c3aed"
+                strokeWidth={2}
+                connectNulls={false}
+                dot={{ r: 2.5 }}
+                activeDot={{ r: 6 }}
+              />
+            </ComposedChart>
+          </ResponsiveContainer>
+        ) : (
+          <div className="flex h-[200px] items-center justify-center rounded-md border border-gray-200 px-4 text-center text-sm text-gray-500 dark:border-gray-700 dark:text-gray-400">
+            No wake times with enough prior nights in this date range.
+          </div>
+        )}
+      </div>
     </section>
   );
 }
