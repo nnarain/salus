@@ -3,6 +3,7 @@
 import { useState, useEffect } from 'react';
 import type { UserProfile } from '@/lib/types';
 import ChartRangeControl from '@/components/ChartRangeControl';
+import ScaleSettingsForm from '@/components/ScaleSettingsForm';
 
 interface UserProfileFormProps {
   onSuccess?: () => void;
@@ -342,6 +343,7 @@ export default function UserProfileForm({
         )}
       </div>
       </form>
+      <ScaleSettingsForm />
     </div>
   );
 }

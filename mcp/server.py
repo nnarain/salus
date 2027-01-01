@@ -23,6 +23,8 @@ mcp = FastMCP(
             "Use edit_entry and delete_entry with the UUID returned by read tools to correct records. "
             "Nutrition accepts separate entries per day; mark incomplete days partial and uncertain values estimated. "
         "Weight is stored in kg. Use find_missing_data to spot gaps and ask the user to fill them. "
+        "For visceral fat, pass through the reported level only; never invent ranges or normalize it. "
+        "The app uses the device range configured in Personal Settings and reports any capped value. "
         "When logging from journal notes, put a short summary of the context (triggers, feelings) in notes."
     ),
     host=os.environ.get("MCP_HOST", "0.0.0.0"),
@@ -49,9 +51,17 @@ async def fetch(resource: str) -> Any:
     return (await request("GET", resource))["data"]
 
 
+def saved_data(result: dict) -> Any:
+    data = result["data"]
+    if isinstance(data, list) and len(data) == 1:
+        data = data[0]
+    if result.get("adjustment") and isinstance(data, dict):
+        data = {**data, "adjustment": result["adjustment"]}
+    return data
+
+
 async def post(resource: str, body: dict) -> Any:
-    data = (await request("POST", resource, body))["data"]
-    return data[0] if isinstance(data, list) and len(data) == 1 else data
+    return saved_data(await request("POST", resource, body))
 
 
 async def load_all() -> dict[str, Any]:
@@ -171,6 +181,15 @@ async def get_current_date() -> dict:
 async def get_profile() -> dict | None:
     """Get the user profile (height, age, biological sex, activity level, daily calorie target)."""
     return await fetch("profile")
+
+
+@mcp.tool()
+async def get_scale_settings() -> dict:
+    """Read the configured proprietary visceral fat range. Null bounds mean no range is configured.
+
+    Only the user changes this range in Personal Settings. Never infer or invent device bounds.
+    """
+    return await fetch("scale-settings")
 
 
 @mcp.tool()
@@ -467,16 +486,17 @@ async def add_biometric(
     value: float,
     unit: Literal["kg", "lbs", "cm", "inches", "%", "level"],
     notes: str | None = None,
-    scale_min: float | None = None,
-    scale_max: float | None = None,
 ) -> dict:
     """Log a single biometric. Units: weight kg/lbs (stored as kg), muscle mass kg, waistline cm/inches, body fat %, visceral fat level.
 
-    Scale bounds are optional and apply only to visceral fat; provide both or leave both unset/null.
+    For visceral fat, pass only the device's reported level as value with unit="level".
+    Never invent, normalize, convert, or supply a proprietary range. The API uses Personal Settings
+    and caps the stored value to those bounds, reporting any adjustment in the response.
+    With no configured range, the reported non-negative level is stored unchanged.
     """
     return await post("biometrics", {
         "date": parse_date(date).isoformat(), "metric_type": metric_type, "value": value, "unit": unit,
-        "scale_min": scale_min, "scale_max": scale_max, "notes": notes,
+        "notes": notes,
     })
 
 
@@ -560,8 +580,12 @@ async def edit_entry(
     entry_id: str,
     changes: dict[str, Any],
 ) -> dict:
-    """Edit an existing entry by UUID. Use the id field returned by its get tool."""
-    return (await request("PATCH", f"{resource}/{entry_id}", changes))["data"]
+    """Edit an existing entry by UUID. Use the id field returned by its get tool.
+
+    For visceral fat, change only the reported level (value), not device bounds.
+    Historical readings keep their original range. The response reports any capped value.
+    """
+    return saved_data(await request("PATCH", f"{resource}/{entry_id}", changes))
 
 
 @mcp.tool()

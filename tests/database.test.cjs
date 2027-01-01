@@ -26,20 +26,26 @@ function loadModule(file, overrides = {}, environment = {}) {
   return { exports: context.exports, reload };
 }
 
-function route(name, query) {
+function route(name, query, scaleRange = null) {
   const weight = loadModule('lib/weight.ts').exports;
   return loadModule(`app/api/${name}/route.ts`, {
-    '@/lib/db': { query },
+    '@/lib/db': { query: (text, values) => name !== 'scale-settings' && scaleRange !== 'database' && text.includes('FROM scale_settings')
+      ? Promise.resolve(scaleRange ? [scaleRange] : [])
+      : query(text, values) },
     '@/lib/weight': weight,
+    '@/lib/scaleSettings': loadModule('lib/scaleSettings.ts').exports,
     '@/lib/bodyFat': loadModule('lib/bodyFat.ts').exports,
     '@/lib/sleepSummary': loadModule('lib/sleepSummary.ts').exports,
   }).exports;
 }
 
-function entryMutationRoute(name, query) {
+function entryMutationRoute(name, query, scaleRange = null) {
   const mutation = loadModule('lib/entryMutation.ts', {
-    '@/lib/db': { query },
+    '@/lib/db': { query: (text, values) => text.includes('FROM scale_settings')
+      ? Promise.resolve(scaleRange ? [scaleRange] : [])
+      : query(text, values) },
     '@/lib/weight': loadModule('lib/weight.ts').exports,
+    '@/lib/scaleSettings': loadModule('lib/scaleSettings.ts').exports,
   }).exports;
   return loadModule(`app/api/${name}/[id]/route.ts`, {
     '@/lib/entryMutation': mutation,
@@ -532,6 +538,138 @@ test('visceral fat CSV import preserves scale range metadata', async () => {
   assert.equal(inserted[4], 0);
   assert.equal(inserted[5], 15);
   assert.equal(inserted[6], 'Scale reading');
+});
+
+test('scale settings save, load, change and clear without rewriting historical readings', async () => {
+  let saved = null;
+  const handler = route('scale-settings', async (text, values) => {
+    assert.doesNotMatch(text, /biometrics|user_profile/);
+    if (text.startsWith('SELECT')) return saved ? [saved] : [];
+    assert.match(text, /ON CONFLICT \(singleton\) DO UPDATE/);
+    saved = { scale_min: values[0], scale_max: values[1] };
+    return [saved];
+  });
+  assert.deepEqual(await (await handler.GET()).json(), { data: { scale_min: null, scale_max: null } });
+  for (const range of [
+    { scale_min: 0, scale_max: 15 },
+    { scale_min: 1, scale_max: 30 },
+    { scale_min: null, scale_max: null },
+  ]) {
+    const response = await handler.POST(postRequest(range));
+    assert.equal(response.status, 200);
+    assert.deepEqual((await response.json()).data, range);
+    assert.deepEqual((await (await handler.GET()).json()).data, range);
+  }
+});
+
+test('scale settings reject invalid and incomplete ranges before saving', async () => {
+  const handler = route('scale-settings', async () => { throw new Error('Unexpected query'); });
+  for (const range of [
+    {}, { scale_min: 0 }, { scale_min: null, scale_max: 15 },
+    { scale_min: 15, scale_max: 15 }, { scale_min: 16, scale_max: 15 },
+    { scale_min: -1, scale_max: 15 }, { scale_min: '0', scale_max: 15 },
+    { scale_min: 0, scale_max: 100000000 }, { scale_min: 0, scale_max: 0.001 },
+    { scale_min: 0, scale_max: 15, value: 8 },
+  ]) assert.equal((await handler.POST(postRequest(range))).status, 400, JSON.stringify(range));
+  const response = await handler.POST(new Request('http://localhost/api/scale-settings', { method: 'POST', body: '{' }));
+  assert.equal(response.status, 400);
+});
+
+test('configured visceral range overrides caller bounds and caps both boundaries with explicit adjustments', async () => {
+  const range = { scale_min: 0, scale_max: 15 };
+  for (const [value, expected] of [[-1, 0], [0, 0], [8, 8], [15, 15], [16, 15]]) {
+    for (const supplied of [{}, { scale_min: 0, scale_max: 99 }, { scale_min: 20 }]) {
+      let inserted;
+      const handler = route('biometrics', async (text, values) => {
+        assert.match(text, /INSERT INTO biometrics/);
+        inserted = Array.from(values);
+        return [{ value: values[2], scale_min: values[4], scale_max: values[5] }];
+      }, range);
+      const response = await handler.POST(postRequest({
+        date: '2026-10-31', metric_type: 'visceral_fat_level', value, unit: 'level', ...supplied,
+      }));
+      assert.equal(response.status, 201);
+      assert.equal(inserted[2], expected);
+      assert.equal(inserted[4], 0);
+      assert.equal(inserted[5], 15);
+      const result = await response.json();
+      if (value === expected) assert.equal(result.adjustment, undefined);
+      else assert.deepEqual(result.adjustment, {
+        original_value: value, stored_value: expected, reason: 'Capped to the device range',
+      });
+    }
+  }
+  const handler = route('biometrics', async (_text, values) => [{ value: values[2] }], { scale_min: 5, scale_max: 30 });
+  const response = await handler.POST(postRequest({
+    date: '2026-11-01', metric_type: 'visceral_fat_level', value: 2, unit: 'level',
+  }));
+  assert.equal((await response.json()).data[0].value, 5);
+});
+
+test('unconfigured visceral readings stay raw without borrowing previous ranges', async () => {
+  const handler = route('biometrics', async (text, values) => {
+    assert.match(text, /INSERT INTO biometrics/);
+    assert.equal(values[2], 16);
+    assert.equal(values[4], null);
+    assert.equal(values[5], null);
+    return [{ value: values[2] }];
+  });
+  const response = await handler.POST(postRequest({
+    date: '2026-10-31', metric_type: 'visceral_fat_level', value: 16, unit: 'level',
+  }));
+  assert.equal(response.status, 201);
+  assert.equal((await response.json()).adjustment, undefined);
+});
+
+test('unavailable scale settings fail explicitly instead of saving an unbounded reading', async () => {
+  let inserted = false;
+  const handler = route('biometrics', async (text) => {
+    if (text.startsWith('INSERT')) inserted = true;
+    throw new Error('Scale settings database unavailable');
+  }, 'database');
+  const response = await handler.POST(postRequest({
+    date: '2026-10-31', metric_type: 'visceral_fat_level', value: 16, unit: 'level',
+  }));
+  assert.equal(response.status, 500);
+  assert.equal(inserted, false);
+});
+
+test('visceral fat edits keep the historical range even after switching scale settings', async () => {
+  const id = randomUUID();
+  for (const bounds of [
+    { scale_min: 0, scale_max: 15 },
+    { scale_min: null, scale_max: null },
+  ]) {
+    const existing = { id, date: '2026-10-31', metric_type: 'visceral_fat_level', value: 8, unit: 'level', ...bounds };
+    let saved;
+    const handler = entryMutationRoute('biometrics', async (text, values) => {
+      if (text.startsWith('SELECT')) return [existing];
+      saved = { ...existing };
+      const fields = [...text.matchAll(/(\w+) = \$\d+/g)].map((match) => match[1]);
+      fields.slice(0, -1).forEach((field, index) => { saved[field] = values[index]; });
+      return [saved];
+    }, { scale_min: 0, scale_max: 30 });
+    const response = await handler.PATCH(patchRequest({ value: 32, scale_min: 0, scale_max: 100 }), { params: Promise.resolve({ id }) });
+    assert.equal(response.status, 200);
+    const max = bounds.scale_max ?? 30;
+    assert.equal(saved.value, max);
+    assert.equal(saved.scale_max, max);
+    assert.equal((await response.json()).adjustment.stored_value, max);
+  }
+});
+
+test('notes-only edits leave a historical visceral reading and its range untouched', async () => {
+  const id = randomUUID();
+  const existing = { id, date: '2026-10-31', metric_type: 'visceral_fat_level', value: 8, unit: 'level', scale_min: 0, scale_max: 15 };
+  const handler = entryMutationRoute('biometrics', async (text, values) => {
+    if (text.startsWith('SELECT')) return [existing];
+    assert.equal(values.length, 2);
+    assert.match(text, /SET notes = \$1 WHERE id = \$2/);
+    return [{ ...existing, notes: values[0] }];
+  }, { scale_min: 0, scale_max: 30 });
+  const response = await handler.PATCH(patchRequest({ notes: 'Corrected note' }), { params: Promise.resolve({ id }) });
+  assert.equal(response.status, 200);
+  assert.equal((await response.json()).data.scale_max, 15);
 });
 
 test('muscle mass API entries persist kilograms and notes without conversion', async () => {
@@ -2112,13 +2250,27 @@ test('real PostgreSQL preserves schema contracts and concurrent saves keep one p
   await assert.rejects(pool.query('INSERT INTO user_profile (height) VALUES (160)'), { code: '23505' });
   await assert.rejects(pool.query('INSERT INTO user_profile (singleton) VALUES (FALSE)'), { code: '23514' });
 
-  const biometrics = route('biometrics', query);
+  const biometrics = route('biometrics', query, 'database');
   const response = await biometrics.POST(postRequest(records.biometrics));
   assert.equal(response.status, 201);
   const entry = (await response.json()).data[0];
   assert.equal(entry.value, 72.5);
   assert.equal(entry.date, '2026-10-31');
   assert.equal(typeof entry.created_at, 'string');
+
+  const scaleSettings = route('scale-settings', query);
+  assert.equal((await scaleSettings.POST(postRequest({ scale_min: 0, scale_max: 15 }))).status, 200);
+  const visceralResponse = await biometrics.POST(postRequest({
+    date: '2026-10-31', metric_type: 'visceral_fat_level', value: 16, unit: 'level', scale_min: 0, scale_max: 99,
+  }));
+  assert.equal(visceralResponse.status, 201);
+  const visceral = (await visceralResponse.json()).data[0];
+  assert.equal(visceral.value, 15);
+  assert.equal(visceral.scale_max, 15);
+  await scaleSettings.POST(postRequest({ scale_min: 0, scale_max: 30 }));
+  const [historical] = await query('SELECT * FROM biometrics WHERE id = $1', [visceral.id]);
+  assert.equal(historical.scale_max, 15);
+  await assert.rejects(pool.query('UPDATE scale_settings SET scale_max = scale_min'), { code: '23514' });
 });
 
 test('production HTTP workflows preserve entry, profile, CSV, and validation contracts', {

@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { normalizeWeightToKilograms } from '@/lib/weight';
 import { query } from '@/lib/db';
+import { applyScaleRange, type ScaleRange } from '@/lib/scaleSettings';
 
 export type EntryResource = 'activities' | 'biometrics' | 'nutrition' | 'sleep' | 'stress';
 
@@ -146,6 +147,23 @@ export async function patchEntry(resource: EntryResource, id: string, request: R
     const [existing] = await query<EntryRecord>(`SELECT * FROM ${config.table} WHERE id = $1`, [id]);
     if (!existing) return NextResponse.json({ error: 'Entry not found' }, { status: 404 });
     const updatedEntry = { ...existing, ...changes };
+    let adjustment = null;
+    if (resource === 'biometrics' && updatedEntry.metric_type === 'visceral_fat_level'
+      && ['value', 'metric_type', 'scale_min', 'scale_max'].some((field) => fields.includes(field))) {
+      const [settings] = await query<ScaleRange>('SELECT scale_min, scale_max FROM scale_settings WHERE singleton = TRUE');
+      // Edits to old readings retain the device range that was saved with them.
+      const range = existing.metric_type === 'visceral_fat_level'
+        && typeof existing.scale_min === 'number' && typeof existing.scale_max === 'number'
+        ? { scale_min: existing.scale_min, scale_max: existing.scale_max }
+        : settings;
+      if (range?.scale_min != null && range.scale_max != null && typeof updatedEntry.value === 'number'
+        && Number.isFinite(updatedEntry.value)) {
+        const scaled = applyScaleRange(updatedEntry.value, range);
+        Object.assign(changes, { value: scaled.value, scale_min: scaled.scale_min, scale_max: scaled.scale_max });
+        Object.assign(updatedEntry, changes);
+        adjustment = scaled.adjustment;
+      }
+    }
     const error = validationError(resource, updatedEntry);
     if (error) return NextResponse.json({ error }, { status: 400 });
 
@@ -170,7 +188,7 @@ export async function patchEntry(resource: EntryResource, id: string, request: R
       [...values, id],
     );
     if (!data) return NextResponse.json({ error: 'Entry not found' }, { status: 404 });
-    return NextResponse.json({ message: 'Entry updated successfully', data }, { status: 200 });
+    return NextResponse.json({ message: 'Entry updated successfully', data, ...(adjustment ? { adjustment } : {}) }, { status: 200 });
   } catch (error) {
     console.error(`Error updating ${resource} entry:`, error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });

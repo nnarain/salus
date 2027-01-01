@@ -47,6 +47,14 @@ I normalize waist-to-height ratio, body fat percentage, and visceral fat level o
 
 TODO
 
+## Scale settings
+
+In **Personal Settings → Scale settings**, save the optional proprietary visceral fat minimum and maximum (for example, **0–15**). Both bounds are required, or leave both blank for raw level-only logging. Settings are saved on the server and are independent of personal profile settings.
+
+New visceral fat readings automatically use the configured range, ignoring caller-supplied bounds. A reported level of 16 with a 0–15 range is stored as 15; the API returns an `adjustment` with the original and stored values, and the input form shows the change. No range is inferred from previous readings. Changing or clearing settings never rewrites historical readings; edits to a scaled historical reading retain its original device range. CSV imports retain their explicitly supplied historical range metadata.
+
+For conversational MCP input, instruct the agent: **“For visceral fat, pass through only the scale's reported level as `value`, with `metric_type="visceral_fat_level"` and `unit="level"`. Do not invent ranges or normalize the value; the app applies my saved scale settings.”** The `add_biometric` tool no longer accepts range arguments; `get_scale_settings` exposes the configured bounds read-only. Without configured bounds, non-negative levels are stored unchanged without a range.
+
 ## Calculations
 
 - **Visceral fat card** — Uses the latest measurement's own device range: `(value - scale_min) / (scale_max - scale_min)`, clamped to 0–1. The border smoothly changes from green at 0 through yellow to red at 1, and the card shows the percentage of that range. Missing or invalid ranges remain neutral. This proprietary device-scale position contributes to the app-defined composite indicator but is not a clinical risk threshold.

@@ -1,7 +1,8 @@
 "use client";
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { BiometricEntry } from '@/lib/types';
+import type { ScaleRange } from '@/lib/scaleSettings';
 
 interface BiometricFormProps {
   onSuccess?: () => void;
@@ -13,36 +14,27 @@ export default function BiometricForm({ onSuccess }: BiometricFormProps = {}) {
     metric_type: 'weight',
     value: '',
     unit: 'kg',
-    scale_min: '',
-    scale_max: '',
     notes: '',
   });
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [message, setMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
-  const latestScaleRange = useRef<{ scale_min: string; scale_max: string } | null>(null);
-  const scaleRangeEdited = useRef(false);
+  const [scaleRange, setScaleRange] = useState<ScaleRange | null>(null);
+  const [rangeLoading, setRangeLoading] = useState(true);
+  const [rangeError, setRangeError] = useState<string | null>(null);
 
   useEffect(() => {
     let active = true;
 
     const loadScaleRange = async () => {
       try {
-        const response = await fetch('/api/biometrics?latestScaleRange=true');
-        if (!response.ok) return;
+        const response = await fetch('/api/scale-settings');
         const result = await response.json();
-        const entry: BiometricEntry | undefined = result.data?.[0];
-        if (!active || latestScaleRange.current || !entry ||
-            !Number.isFinite(entry.scale_min) || !Number.isFinite(entry.scale_max)) return;
-
-        const range = { scale_min: String(entry.scale_min), scale_max: String(entry.scale_max) };
-        latestScaleRange.current = range;
-        if (!scaleRangeEdited.current) {
-          setFormData((prev) => prev.metric_type === 'visceral_fat_level'
-            ? { ...prev, ...range }
-            : prev);
-        }
+        if (!response.ok) throw new Error(result.error || 'Failed to load scale settings');
+        if (active) setScaleRange(result.data);
       } catch (error) {
-        if (active) console.error('Failed to load previous visceral fat range:', error);
+        if (active) setRangeError(error instanceof Error ? error.message : 'Failed to load scale settings');
+      } finally {
+        if (active) setRangeLoading(false);
       }
     };
 
@@ -61,12 +53,6 @@ export default function BiometricForm({ onSuccess }: BiometricFormProps = {}) {
         metric_type: formData.metric_type,
         value: parseFloat(formData.value),
         unit: formData.unit,
-        scale_min: formData.metric_type === 'visceral_fat_level' && formData.scale_min !== ''
-          ? parseFloat(formData.scale_min)
-          : undefined,
-        scale_max: formData.metric_type === 'visceral_fat_level' && formData.scale_max !== ''
-          ? parseFloat(formData.scale_max)
-          : undefined,
         notes: formData.notes || undefined,
       };
 
@@ -84,10 +70,9 @@ export default function BiometricForm({ onSuccess }: BiometricFormProps = {}) {
         throw new Error(result.error || 'Failed to save data');
       }
 
-      if (formData.metric_type === 'visceral_fat_level' && formData.scale_min !== '' && formData.scale_max !== '') {
-        latestScaleRange.current = { scale_min: formData.scale_min, scale_max: formData.scale_max };
-      }
-      setMessage({ type: 'success', text: 'Biometric data saved successfully!' });
+      setMessage({ type: 'success', text: result.adjustment
+        ? `Biometric data saved. Reported level ${result.adjustment.original_value} was capped to ${result.adjustment.stored_value}.`
+        : 'Biometric data saved successfully!' });
       
       // Reset form (keep date and metric_type)
       setFormData({
@@ -98,7 +83,7 @@ export default function BiometricForm({ onSuccess }: BiometricFormProps = {}) {
 
       // Call onSuccess callback if provided (e.g., to close modal)
       if (onSuccess) {
-        setTimeout(() => onSuccess(), 1000); // Small delay to show success message
+        setTimeout(() => onSuccess(), result.adjustment ? 5000 : 1000);
       }
     } catch (error) {
       setMessage({
@@ -112,20 +97,17 @@ export default function BiometricForm({ onSuccess }: BiometricFormProps = {}) {
 
   const handleChange = (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>) => {
     const { name, value } = e.target;
-    if (name === 'scale_min' || name === 'scale_max') scaleRangeEdited.current = true;
-    if (name === 'metric_type') scaleRangeEdited.current = false;
-    const range = latestScaleRange.current;
     setFormData((prev) => {
       // Auto-update unit when metric type changes
       if (name === 'metric_type') {
         if (value === 'weight' || value === 'muscle_mass') {
-          return { ...prev, [name]: value, unit: 'kg', scale_min: '', scale_max: '' };
+          return { ...prev, [name]: value, unit: 'kg' };
         } else if (value === 'body_fat_percentage') {
-          return { ...prev, [name]: value, unit: '%', scale_min: '', scale_max: '' };
+          return { ...prev, [name]: value, unit: '%' };
         } else if (value === 'waistline') {
-          return { ...prev, [name]: value, unit: 'cm', scale_min: '', scale_max: '' };
+          return { ...prev, [name]: value, unit: 'cm' };
         } else if (value === 'visceral_fat_level') {
-          return { ...prev, [name]: value, unit: 'level', scale_min: range?.scale_min ?? '', scale_max: range?.scale_max ?? '' };
+          return { ...prev, [name]: value, unit: 'level' };
         }
       }
       return {
@@ -188,8 +170,9 @@ export default function BiometricForm({ onSuccess }: BiometricFormProps = {}) {
               value={formData.value}
               onChange={handleChange}
               step="0.01"
-              min={formData.metric_type === 'visceral_fat_level' ? formData.scale_min || '0' : '0.01'}
-              max={formData.metric_type === 'visceral_fat_level' ? formData.scale_max || undefined : undefined}
+              min={formData.metric_type === 'visceral_fat_level'
+                ? scaleRange?.scale_min != null ? undefined : '0'
+                : '0.01'}
               required
               placeholder="0.00"
               className="w-full px-4 py-2 border border-gray-300 dark:border-gray-600 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent dark:bg-gray-700 dark:text-white"
@@ -230,44 +213,12 @@ export default function BiometricForm({ onSuccess }: BiometricFormProps = {}) {
         </div>
 
         {formData.metric_type === 'visceral_fat_level' && (
-          <div>
-            <p className="mb-2 text-sm font-medium text-gray-700 dark:text-gray-300">Scale range (Optional)</p>
-            <div className="grid grid-cols-2 gap-4">
-              <div>
-                <label htmlFor="scale_min" className="mb-2 block text-xs text-gray-600 dark:text-gray-400">
-                  Minimum level
-                </label>
-                <input
-                  type="number"
-                  id="scale_min"
-                  name="scale_min"
-                  value={formData.scale_min}
-                  onChange={handleChange}
-                  step="0.01"
-                  placeholder="e.g. 0"
-                  className="w-full rounded-lg border border-gray-300 px-4 py-2 dark:border-gray-600 dark:bg-gray-700 dark:text-white"
-                />
-              </div>
-              <div>
-                <label htmlFor="scale_max" className="mb-2 block text-xs text-gray-600 dark:text-gray-400">
-                  Maximum level
-                </label>
-                <input
-                  type="number"
-                  id="scale_max"
-                  name="scale_max"
-                  value={formData.scale_max}
-                  onChange={handleChange}
-                  step="0.01"
-                  placeholder="e.g. 15"
-                  className="w-full rounded-lg border border-gray-300 px-4 py-2 dark:border-gray-600 dark:bg-gray-700 dark:text-white"
-                />
-              </div>
-            </div>
-            <p className="mt-2 text-xs text-gray-500 dark:text-gray-400">
-              Store the device&apos;s range with the reading so future comparisons can account for scale differences.
-            </p>
-          </div>
+          <p className="text-sm text-gray-600 dark:text-gray-400" role="status">
+            {rangeLoading ? 'Loading scale settings...' : rangeError ? rangeError
+              : scaleRange?.scale_min != null && scaleRange.scale_max != null
+                ? `Device range: ${scaleRange.scale_min} to ${scaleRange.scale_max}. Enter the reported level; out-of-range levels are capped. Change the range in Personal Settings.`
+                : 'Enter the reported level. No device range is configured; set an optional range in Personal Settings.'}
+          </p>
         )}
 
         {/* Notes */}
@@ -289,7 +240,7 @@ export default function BiometricForm({ onSuccess }: BiometricFormProps = {}) {
         {/* Submit Button */}
         <button
           type="submit"
-          disabled={isSubmitting}
+          disabled={isSubmitting || (formData.metric_type === 'visceral_fat_level' && (rangeLoading || !!rangeError))}
           className="w-full bg-blue-500 hover:bg-blue-600 text-white font-semibold py-3 px-6 rounded-lg transition-colors disabled:bg-gray-400 disabled:cursor-not-allowed"
         >
           {isSubmitting ? 'Saving...' : 'Save Biometric Data'}

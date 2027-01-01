@@ -3,6 +3,7 @@ import { query } from '@/lib/db';
 import { normalizeWeightToKilograms } from '@/lib/weight';
 import { getBodyFatEstimates } from '@/lib/bodyFat';
 import type { BiometricEntry, UserProfile } from '@/lib/types';
+import { applyScaleRange, type ScaleRange } from '@/lib/scaleSettings';
 
 export async function POST(request: NextRequest) {
   try {
@@ -17,7 +18,7 @@ export async function POST(request: NextRequest) {
     }
 
     const isVisceralFat = body.metric_type === 'visceral_fat_level';
-    if (!Number.isFinite(body.value) || (isVisceralFat ? body.value < 0 : body.value <= 0)) {
+    if (!Number.isFinite(body.value) || (!isVisceralFat && body.value <= 0)) {
       return NextResponse.json(
         { error: isVisceralFat ? 'Visceral fat level must be a non-negative number' : 'Value must be a positive number' },
         { status: 400 }
@@ -30,6 +31,20 @@ export async function POST(request: NextRequest) {
 
     if (body.metric_type === 'muscle_mass' && body.unit !== 'kg') {
       return NextResponse.json({ error: 'Muscle mass unit must be "kg"' }, { status: 400 });
+    }
+
+    let adjustment = null;
+    if (isVisceralFat) {
+      const [settings] = await query<ScaleRange>('SELECT scale_min, scale_max FROM scale_settings WHERE singleton = TRUE');
+      if (settings?.scale_min != null && settings.scale_max != null) {
+        const scaled = applyScaleRange(body.value, settings);
+        body.value = scaled.value;
+        body.scale_min = scaled.scale_min;
+        body.scale_max = scaled.scale_max;
+        adjustment = scaled.adjustment;
+      } else if (body.value < 0) {
+        return NextResponse.json({ error: 'Visceral fat level must be a non-negative number' }, { status: 400 });
+      }
     }
 
     const hasScaleMin = body.scale_min != null;
@@ -66,7 +81,7 @@ export async function POST(request: NextRequest) {
     );
 
     return NextResponse.json(
-      { message: 'Biometric data saved successfully', data },
+      { message: 'Biometric data saved successfully', data, ...(adjustment ? { adjustment } : {}) },
       { status: 201 }
     );
   } catch (error) {
